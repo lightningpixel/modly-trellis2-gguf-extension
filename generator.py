@@ -278,12 +278,13 @@ class Trellis2GGUFGenerator(BaseGenerator):
 
     @staticmethod
     def _find_system_ptxas(min_cuda_ver: tuple[int, int] = (0, 0)) -> str | None:
-        """Return the path to the best ptxas.exe >= min_cuda_ver, or None.
+        """Return the path to the best ptxas >= min_cuda_ver, or None.
 
         Search order:
-          1. Standard CUDA Toolkit path (C:\\Program Files\\NVIDIA GPU Computing Toolkit\\...)
+          1. Standard CUDA Toolkit paths (Windows and Linux)
           2. CUDA_PATH environment variable
-          3. triton-windows bundled ptxas (version detected via 'ptxas --version')
+          3. Triton bundled ptxas / ptxas-blackwell (version detected via --version)
+          4. ptxas on the system PATH (triton-windows may install it to venv/Scripts)
         """
         import glob as _glob
         import os as _os
@@ -292,6 +293,8 @@ class Trellis2GGUFGenerator(BaseGenerator):
 
         def _ver_from_path(path: str) -> tuple[int, int]:
             m = _re.search(r'CUDA[/\\]v(\d+)\.(\d+)', path, _re.IGNORECASE)
+            if not m:
+                m = _re.search(r'cuda-(\d+)\.(\d+)', path, _re.IGNORECASE)
             return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
 
         def _ver_from_binary(path: str) -> tuple[int, int]:
@@ -309,18 +312,24 @@ class Trellis2GGUFGenerator(BaseGenerator):
         # (version, path) pairs
         candidates: list[tuple[tuple[int, int], str]] = []
 
-        # 1. Standard CUDA Toolkit location
+        # 1. Standard CUDA Toolkit locations
         for p in _glob.glob(
             r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*\bin\ptxas.exe"
         ):
             v = _ver_from_path(p)
             if v != (0, 0):
                 candidates.append((v, p))
+        for p in _glob.glob("/usr/local/cuda*/bin/ptxas"):
+            v = _ver_from_path(p)
+            if v == (0, 0):
+                v = _ver_from_binary(p)
+            candidates.append((v, p))
 
         # 2. CUDA_PATH env var
         cuda_path = _os.environ.get("CUDA_PATH", "")
         if cuda_path:
-            p = _os.path.join(cuda_path, "bin", "ptxas.exe")
+            ptxas_name = "ptxas.exe" if _os.name == "nt" else "ptxas"
+            p = _os.path.join(cuda_path, "bin", ptxas_name)
             if _os.path.isfile(p):
                 # (0, 0) is a truthy tuple, so this must be an explicit test:
                 # `_ver_from_path(p) or _ver_from_binary(p)` would never fall
@@ -331,23 +340,30 @@ class Trellis2GGUFGenerator(BaseGenerator):
                     v = _ver_from_binary(p)
                 candidates.append((v, p))
 
-        # 3. triton-windows bundled ptxas (inside the triton package dir)
+        # 3. Triton bundled ptxas (inside the triton package dir).
+        #    Triton 3.3.x on Linux ships ptxas-blackwell 12.8 for SM >= 10.0.
         try:
             import triton as _triton
             _triton_dir = Path(_triton.__file__).parent
-            for _p in _triton_dir.rglob("ptxas.exe"):
-                _v = _ver_from_binary(str(_p))
-                candidates.append((_v, str(_p)))
+            _seen: set[str] = set()
+            for _name in ("ptxas.exe", "ptxas", "ptxas-blackwell.exe", "ptxas-blackwell"):
+                for _p in _triton_dir.rglob(_name):
+                    _ps = str(_p)
+                    if _ps not in _seen and _p.is_file():
+                        _seen.add(_ps)
+                        _v = _ver_from_binary(_ps)
+                        candidates.append((_v, _ps))
         except Exception:
             pass
 
         # 4. ptxas on the system PATH (triton-windows may install it to venv/Scripts)
         try:
             import shutil as _shutil
-            _ptxas_path = _shutil.which("ptxas.exe") or _shutil.which("ptxas")
-            if _ptxas_path:
-                _v = _ver_from_binary(_ptxas_path)
-                candidates.append((_v, _ptxas_path))
+            for _name in ("ptxas.exe", "ptxas", "ptxas-blackwell.exe", "ptxas-blackwell"):
+                _ptxas_path = _shutil.which(_name)
+                if _ptxas_path:
+                    _v = _ver_from_binary(_ptxas_path)
+                    candidates.append((_v, _ptxas_path))
         except Exception:
             pass
 
@@ -373,7 +389,8 @@ class Trellis2GGUFGenerator(BaseGenerator):
                   bf16 feats → fp16 before the C++ kernel call and back after (safety net;
                   with CONV='flex_gemm' this path is not reached in normal operation).
         Step 2  — Backend switch: if a non-Triton conv backend is already registered, switch to it.
-        Step 2b — triton-windows upgrade: auto-upgrade to >= 3.3.1 which bundles ptxas 12.8.
+        Step 2b — Triton upgrade: ensure >= 3.3.1, which fixes SM 12.x compilation in
+                  TritonGPUAccelerateMatmul and bundles ptxas 12.8.
         """
         import os as _os
 
@@ -412,6 +429,10 @@ class Trellis2GGUFGenerator(BaseGenerator):
             ptxas = self._find_system_ptxas(min_cuda_ver=(12, 8))
             if ptxas:
                 _os.environ["TRITON_PTXAS_PATH"] = ptxas
+                if Path(ptxas).name.startswith("ptxas-blackwell"):
+                    # Triton 3.3.x selects ptxas-blackwell for SM >= 10.0 and
+                    # reads TRITON_PTXAS-BLACKWELL_PATH for that binary.
+                    _os.environ.setdefault("TRITON_PTXAS-BLACKWELL_PATH", ptxas)
                 print(f"[Trellis2] Blackwell: TRITON_PTXAS_PATH={ptxas}")
             else:
                 # Also log any ptxas that were found but are too old (diagnostic help)
@@ -530,51 +551,54 @@ class Trellis2GGUFGenerator(BaseGenerator):
         except Exception as _e:
             print(f"[Trellis2] Blackwell: backend switch unavailable ({_e}).")
 
-        # ── 2b. Auto-upgrade triton-windows if it predates Blackwell support ── #
-        # Only needed when no working ptxas was found in step 1.
-        # triton-windows >= 3.3.1 bundles ptxas 12.8 which supports SM 12.x.
-        # Older versions cannot assemble SM 12.x PTX into a valid cubin.
-        # The SM-spoof workaround (downgrading to SM 9.0) doesn't help either:
-        # SM 9.0 cubins are not forward-compatible with SM 12.x hardware.
-        # Upgrade the package inside the extension venv right now, before
-        # trellis2_gguf is imported, so the fresh triton is picked up by flex_gemm's
-        # module-level @triton.autotune decorators.
-        if "TRITON_PTXAS_PATH" not in _os.environ:
-            try:
-                import triton as _triton_chk
-                import re as _re2
-                _m2 = _re2.match(r"(\d+)\.(\d+)\.(\d+)", _triton_chk.__version__)
-                if _m2 and tuple(int(x) for x in _m2.groups()) < (3, 3, 1):
-                    _old_tv = _triton_chk.__version__
-                    print(f"[Trellis2] Blackwell: triton-windows {_old_tv} < 3.3.1 — auto-upgrading...")
-                    import subprocess as _sp2
-                    import platform as _plat2
-                    _venv_pip = _EXTENSION_DIR / "venv" / (
-                        "Scripts/pip.exe" if _plat2.system() == "Windows" else "bin/pip"
+        # ── 2b. Ensure Triton >= 3.3.1 on Blackwell ───────────────────────── #
+        # Triton 3.3.0 (pinned by PyTorch 2.7.0 cu128) cannot compile tl.dot
+        # kernels for compute capability 12.x: TritonGPUAccelerateMatmul fails
+        # with "PassManager::run failed".  Fixed in Triton 3.3.1 (PR #6131,
+        # cherry-picked in #6771), which also bundles ptxas 12.8 for SM 12.x.
+        # This is independent of ptxas, so upgrade even if step 1 found one.
+        # Upgrade inside the extension venv before trellis2_gguf is imported,
+        # so flex_gemm's Triton kernels pick up the new version.
+        try:
+            import triton as _triton_chk
+            import re as _re2
+            _m2 = _re2.match(r"(\d+)\.(\d+)\.(\d+)", _triton_chk.__version__)
+            if _m2 and tuple(int(x) for x in _m2.groups()) < (3, 3, 1):
+                _old_tv = _triton_chk.__version__
+                import subprocess as _sp2
+                import platform as _plat2
+                _is_win = _plat2.system() == "Windows"
+                _triton_spec = (
+                    "triton-windows>=3.3.1,<4.0" if _is_win else "triton==3.3.1"
+                )
+                _pkg_label = "triton-windows" if _is_win else "triton"
+                print(f"[Trellis2] Blackwell: {_pkg_label} {_old_tv} < 3.3.1 — auto-upgrading...")
+                _venv_pip = _EXTENSION_DIR / "venv" / (
+                    "Scripts/pip.exe" if _is_win else "bin/pip"
+                )
+                if _venv_pip.exists():
+                    _r = _sp2.run(
+                        [str(_venv_pip), "install", "--no-deps", "--force-reinstall", _triton_spec],
+                        capture_output=True, text=True, timeout=300,
                     )
-                    if _venv_pip.exists():
-                        _r = _sp2.run(
-                            [str(_venv_pip), "install", "triton-windows>=3.3.1,<4.0"],
-                            capture_output=True, text=True, timeout=300,
-                        )
-                        if _r.returncode == 0:
-                            for _k in list(sys.modules.keys()):
-                                if _k == "triton" or _k.startswith("triton."):
-                                    sys.modules.pop(_k, None)
-                            import triton as _triton_new
-                            print(f"[Trellis2] Blackwell: triton-windows upgraded "
-                                  f"{_old_tv} -> {_triton_new.__version__}")
-                            return
-                        else:
-                            print(f"[Trellis2] Blackwell: triton-windows upgrade failed:\n{_r.stderr.strip()}")
+                    if _r.returncode == 0:
+                        for _k in list(sys.modules.keys()):
+                            if _k == "triton" or _k.startswith("triton."):
+                                sys.modules.pop(_k, None)
+                        import triton as _triton_new
+                        print(f"[Trellis2] Blackwell: {_pkg_label} upgraded "
+                              f"{_old_tv} -> {_triton_new.__version__}")
                     else:
-                        print(f"[Trellis2] Blackwell: venv pip not found at {_venv_pip}.")
-            except Exception as _e2:
-                print(f"[Trellis2] Blackwell: could not auto-upgrade triton-windows ({_e2}).")
+                        print(f"[Trellis2] Blackwell: {_pkg_label} upgrade failed:\n{_r.stderr.strip()}")
+                else:
+                    print(f"[Trellis2] Blackwell: venv pip not found at {_venv_pip}.")
+        except Exception as _e2:
+            print(f"[Trellis2] Blackwell: could not auto-upgrade Triton ({_e2}).")
 
-        print("[Trellis2] Blackwell: no working ptxas or backend found. "
-              "Install CUDA Toolkit 12.8+ from https://developer.nvidia.com/cuda-downloads "
-              "or run a Repair in Modly to reinstall with triton-windows >= 3.3.1.")
+        if "TRITON_PTXAS_PATH" not in _os.environ:
+            print("[Trellis2] Blackwell: warning — no ptxas >= 12.8 found in system "
+                  "paths; relying on Triton's bundled ptxas-blackwell. "
+                  "If compilation fails, install CUDA Toolkit 12.8+ or run Repair in Modly.")
 
     def _probe_cumesh_remesh(self) -> None:
         """
