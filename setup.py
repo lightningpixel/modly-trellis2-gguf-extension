@@ -5,7 +5,7 @@ Creates an isolated venv and installs all required dependencies:
   - PyTorch (version selected by GPU SM / CUDA driver)
   - Custom CUDA wheels from https://pozzettiandrea.github.io/cuda-wheels/
       cumesh, flex-gemm (required); nvdiffrast, o-voxel (optional)
-  - triton-windows (Windows only)
+  - triton-windows (Windows) / triton upgrade (Linux, Blackwell)
   - Python packages from requirements (gguf, meshlib, rembg, trimesh, …)
   - trellis2_gguf source package (from ComfyUI-Trellis2-GGUF GitHub)
   - Patches: flexible_dual_grid.py, remeshing.py
@@ -366,6 +366,48 @@ def _install_triton_windows(venv: Path, torch_ver: str, gpu_sm: int = 0) -> None
 
 
 # --------------------------------------------------------------------------- #
+# triton (Linux upgrade for consumer Blackwell, SM 12.x)                       #
+# --------------------------------------------------------------------------- #
+
+def _get_installed_triton_version(venv: Path) -> tuple[int, int, int] | None:
+    """Return the installed Triton version as a tuple, or None if undetectable."""
+    exe = _python(venv)
+    try:
+        out = subprocess.check_output(
+            [str(exe), "-c",
+             "import importlib.metadata as m; print(m.version('triton'))"],
+            text=True,
+        ).strip()
+    except Exception:
+        return None
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", out)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _install_triton_linux(venv: Path, gpu_sm: int = 0) -> None:
+    """Upgrade Triton on Linux for consumer Blackwell (SM 12.x).
+
+    PyTorch 2.7.0 (cu128) pins triton==3.3.0, whose TritonGPUAccelerateMatmul
+    pass does not handle compute capability 12.0: every tl.dot kernel (such as
+    flex_gemm's sparse conv) fails with "PassManager::run failed".
+    Fixed in Triton 3.3.1 (triton-lang PR #6131, cherry-picked in #6771).
+    Re-run after the PyTorch install so Repair doesn't leave triton at 3.3.0.
+    """
+    if platform.system() != "Linux" or gpu_sm < 120:
+        return
+    ver = _get_installed_triton_version(venv)
+    if ver is not None and ver >= (3, 3, 1):
+        return
+    print(f"[setup] Installing triton==3.3.1 for Blackwell SM {gpu_sm} …")
+    try:
+        _pip(venv, "install", "--no-deps", "--force-reinstall", "triton==3.3.1")
+        print("[setup] triton 3.3.1 installed.")
+    except subprocess.CalledProcessError as exc:
+        print(f"[setup] WARNING: triton 3.3.1 install failed ({exc}). "
+              "Sparse conv kernels may fail to compile on SM 12.x.")
+
+
+# --------------------------------------------------------------------------- #
 # trellis2_gguf source                                                         #
 # --------------------------------------------------------------------------- #
 
@@ -672,10 +714,11 @@ def setup(python_exe: str, ext_dir: Path, gpu_sm: int, cuda_version: int = 0) ->
     # ── Custom CUDA wheels (cumesh, nvdiffrast, flex_gemm, …) ─────────── #
     _install_cuda_wheels(venv, gpu_sm, cuda_version)
 
-    # ── triton-windows ────────────────────────────────────────────────── #
+    # ── triton-windows / Linux triton upgrade ─────────────────────────── #
     torch_ver = _get_torch_version(venv)
     if torch_ver:
         _install_triton_windows(venv, torch_ver, gpu_sm)
+    _install_triton_linux(venv, gpu_sm)
 
     # ── trellis2_gguf source ──────────────────────────────────────────── #
     _install_trellis2_gguf(venv)
